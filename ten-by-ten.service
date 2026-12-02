@@ -1,0 +1,18 @@
+[Unit]
+Description=Telegram bot "10 na 10"
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Користувач, під яким крутиться бот (напр. ubuntu на Oracle/Hetzner)
+User=ubuntu
+WorkingDirectory=/home/ubuntu/ten-by-ten
+# Токен і шлях до бази тримаємо в окремому файлі (не в юніті)
+EnvironmentFile=/home/ubuntu/ten-by-ten/.env
+ExecStart=/home/ubuntu/ten-by-ten/venv/bin/python bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
