@@ -21,6 +21,15 @@ import storage
 from tasks_pool import TASKS
 
 
+def _run_coro(coro):
+    """Запускає асинхронну корутину без створення socketpair event loop."""
+    try:
+        while True:
+            coro.send(None)
+    except StopIteration as stop:
+        return stop.value
+
+
 class PickerTests(unittest.TestCase):
     def test_avoids_excluded_and_balances_categories(self):
         pool = {
@@ -147,12 +156,17 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(cleared, 1)
         self.assertEqual(storage.stats(self.conn, chat_id, "2026-12-05")["debt"], 0)
 
-    def test_custom_tasks_and_disabled_cats(self):
+    def test_user_tasks_categories_and_disabled_cats(self):
         chat_id = 333
-        cid = storage.add_custom_task(self.conn, chat_id, "Власне", "Медитація {n} хв")
-        rows = storage.list_custom_tasks(self.conn, chat_id)
+        storage.add_user_category(self.conn, chat_id, "Робота", "💼")
+        cid = storage.add_user_task(self.conn, chat_id, "Робота", "Рев'ю {n} PR")
+        rows = storage.user_task_rows(self.conn, chat_id)
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["text"], "Медитація {n} хв")
+        self.assertEqual((rows[0]["category"], rows[0]["text"]), ("Робота", "Рев'ю {n} PR"))
+
+        storage.delete_user_category(self.conn, chat_id, "Робота")
+        rows = storage.user_task_rows(self.conn, chat_id)
+        self.assertEqual(rows[0]["category"], "Моє")
 
         storage.set_disabled_cats(self.conn, chat_id, ["Код", "Побут"])
         self.assertEqual(
@@ -160,8 +174,8 @@ class StorageTests(unittest.TestCase):
             ["Код", "Побут"],
         )
 
-        self.assertTrue(storage.delete_custom_task(self.conn, cid, chat_id))
-        self.assertEqual(storage.list_custom_tasks(self.conn, chat_id), [])
+        self.assertTrue(storage.delete_user_task(self.conn, chat_id, cid))
+        self.assertEqual(storage.user_task_rows(self.conn, chat_id), [])
 
 
 class BotHelperTests(unittest.TestCase):
@@ -173,7 +187,12 @@ class BotHelperTests(unittest.TestCase):
         self.assertIn("A &lt; B &amp; C &gt; D", text)
         self.assertIsNotNone(kb)
 
-    def test_ensure_today_tasks_uses_custom_pool(self):
+    def test_parse_add(self):
+        resolver = lambda h: "Тіло" if h.lower() == "тіло" else None
+        self.assertEqual(bot.parse_add("тіло: присісти {n}", resolver), ("Тіло", "присісти {n}"))
+        self.assertEqual(bot.parse_add("винести сміття", resolver), ("Моє", "винести сміття"))
+
+    def test_ensure_today_tasks_uses_user_pool(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = os.path.join(tmp, "test.db")
             conn = storage.get_conn(db_path)
@@ -181,11 +200,8 @@ class BotHelperTests(unittest.TestCase):
                 storage.init_db(conn)
                 storage.set_obsyag(conn, 555, 1)
                 storage.set_norma(conn, 555, 9)
-                for cat in TASKS:
-                    pass
-                # Вимкнемо всі стандартні категорії, лишимо тільки власне
                 storage.set_disabled_cats(conn, 555, list(TASKS.keys()))
-                storage.add_custom_task(conn, 555, "Власне", "Своє завдання на {n}")
+                storage.add_user_task(conn, 555, "Моє", "Своє завдання на {n}")
                 bot.ensure_today_tasks(conn, 555, "2026-12-05")
                 open_tasks = storage.get_open_tasks(conn, 555)
                 self.assertEqual(len(open_tasks), 1)
@@ -201,8 +217,7 @@ class _FakeJobQueue:
         self.removed = []
 
     def get_jobs_by_name(self, name):
-        matches = [j for j in (self.daily + self.once) if j.name == name]
-        return matches
+        return [j for j in (self.daily + self.once) if j.name == name]
 
     def run_daily(self, callback, time, chat_id, name):
         job = SimpleNamespace(
@@ -225,7 +240,7 @@ class _FakeJobQueue:
         return job
 
 
-class AsyncHandlerTests(unittest.IsolatedAsyncioTestCase):
+class AsyncHandlerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.orig_db = bot.DB
@@ -238,7 +253,7 @@ class AsyncHandlerTests(unittest.IsolatedAsyncioTestCase):
         bot.DB = self.orig_db
         self.tmp.cleanup()
 
-    async def test_on_startup_restores_jobs_and_reminders(self):
+    def test_on_startup_restores_jobs_and_reminders(self):
         now = datetime.now(bot.TZ)
         conn = storage.get_conn(bot.DB)
         storage.ensure_user(conn, 1)
@@ -253,7 +268,7 @@ class AsyncHandlerTests(unittest.IsolatedAsyncioTestCase):
         fake_bot = SimpleNamespace(set_my_commands=AsyncMock())
         app = SimpleNamespace(job_queue=jq, bot=fake_bot)
 
-        await bot.on_startup(app)
+        _run_coro(bot.on_startup(app))
 
         self.assertEqual(len(jq.daily), 3)
         rem_chats = {j.chat_id for j in jq.once}
@@ -264,7 +279,7 @@ class AsyncHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(storage.get_user_settings(conn, 3)["next_reminder_at"])
         conn.close()
 
-    async def test_done_undo_and_swap_buttons(self):
+    def test_done_undo_and_swap_buttons(self):
         chat_id = 777
         conn = storage.get_conn(bot.DB)
         storage.ensure_user(conn, chat_id)
@@ -291,7 +306,7 @@ class AsyncHandlerTests(unittest.IsolatedAsyncioTestCase):
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
         )
-        await bot.on_button(SimpleNamespace(callback_query=q_done), ctx)
+        _run_coro(bot.on_button(SimpleNamespace(callback_query=q_done), ctx))
         fake_bot.send_message.assert_awaited_once()
 
         # Натискаємо undo
@@ -301,7 +316,7 @@ class AsyncHandlerTests(unittest.IsolatedAsyncioTestCase):
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
         )
-        await bot.on_button(SimpleNamespace(callback_query=q_undo), ctx)
+        _run_coro(bot.on_button(SimpleNamespace(callback_query=q_undo), ctx))
         conn = storage.get_conn(bot.DB)
         self.assertEqual(len(storage.get_open_tasks(conn, chat_id)), 2)
         conn.close()
@@ -313,12 +328,80 @@ class AsyncHandlerTests(unittest.IsolatedAsyncioTestCase):
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
         )
-        await bot.on_button(SimpleNamespace(callback_query=q_swap), ctx)
+        _run_coro(bot.on_button(SimpleNamespace(callback_query=q_swap), ctx))
         conn = storage.get_conn(bot.DB)
         open_texts = {t["text"] for t in storage.get_open_tasks(conn, chat_id)}
         conn.close()
         self.assertIn("Задача A", open_texts)
         self.assertNotIn("Задача B", open_texts)
+
+    def test_debts_clear_and_category_toggle_guard(self):
+        chat_id = 888
+        conn = storage.get_conn(bot.DB)
+        storage.ensure_user(conn, chat_id)
+        storage.assign_daily(conn, chat_id, "2026-12-01", [("Код", "Старий борг")])
+        storage.carry_over_debts(conn, chat_id, bot.today_str())
+        storage.set_disabled_cats(conn, chat_id, [c for c in TASKS if c != "Код"])
+        conn.close()
+
+        jq = _FakeJobQueue()
+        fake_bot = SimpleNamespace(send_message=AsyncMock())
+        ctx = SimpleNamespace(bot=fake_bot, application=SimpleNamespace(job_queue=jq))
+
+        # Спроба вимкнути останню активну категорію ("Код" = index 0) має показати alert
+        q_cat = SimpleNamespace(
+            data="cat:b:0",
+            message=SimpleNamespace(chat_id=chat_id),
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        _run_coro(bot.on_button(SimpleNamespace(callback_query=q_cat), ctx))
+        q_cat.answer.assert_awaited_once_with(
+            "Має залишатися активною хоча б 1 категорія із завданнями!",
+            show_alert=True,
+        )
+
+        # Списання боргів
+        q_clear = SimpleNamespace(
+            data="debts:clear",
+            message=SimpleNamespace(chat_id=chat_id),
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        _run_coro(bot.on_button(SimpleNamespace(callback_query=q_clear), ctx))
+        conn = storage.get_conn(bot.DB)
+        self.assertEqual(storage.get_open_tasks(conn, chat_id), [])
+        conn.close()
+
+    def test_reminder_persisted_and_cleared_on_fire(self):
+        chat_id = 999
+        conn = storage.get_conn(bot.DB)
+        storage.ensure_user(conn, chat_id)
+        storage.assign_daily(conn, chat_id, bot.today_str(), [("Код", "Тест")])
+        conn.close()
+
+        jq = _FakeJobQueue()
+        fake_bot = SimpleNamespace(send_message=AsyncMock())
+        ctx = SimpleNamespace(bot=fake_bot, application=SimpleNamespace(job_queue=jq))
+
+        q_next = SimpleNamespace(
+            data="next:30",
+            message=SimpleNamespace(chat_id=chat_id),
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        _run_coro(bot.on_button(SimpleNamespace(callback_query=q_next), ctx))
+        conn = storage.get_conn(bot.DB)
+        self.assertIsNotNone(storage.get_user_settings(conn, chat_id)["next_reminder_at"])
+        conn.close()
+        self.assertEqual(len(jq.once), 1)
+
+        rem_ctx = SimpleNamespace(bot=fake_bot, job=SimpleNamespace(chat_id=chat_id))
+        _run_coro(bot.reminder_job(rem_ctx))
+        conn = storage.get_conn(bot.DB)
+        self.assertIsNone(storage.get_user_settings(conn, chat_id)["next_reminder_at"])
+        conn.close()
+        self.assertEqual(fake_bot.send_message.await_count, 2)
 
 
 if __name__ == "__main__":
