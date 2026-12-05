@@ -10,6 +10,7 @@ Telegram-бот "10 на 10".
 
 import os
 import logging
+from collections import Counter
 from datetime import datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -37,16 +38,66 @@ def today_str():
     return datetime.now(TZ).strftime("%Y-%m-%d")
 
 
-def _emoji(cat):
-    return CATEGORY_EMOJI.get(cat, "•")
+def _emoji(cat, emap=None):
+    return (emap or CATEGORY_EMOJI).get(cat, "•")
 
 
 def render(picked, norma):
-    """Підставляє норму {n} у шаблони завдань: [(cat, text), ...]."""
-    return [(cat, tmpl.format(n=norma)) for cat, tmpl in picked]
+    """Підставляє норму замість {n}. replace, а не format — безпечно для
+    власних завдань користувача з будь-якими символами (дужки тощо)."""
+    return [(cat, tmpl.replace("{n}", str(norma))) for cat, tmpl in picked]
 
 
-def build_list_message(open_tasks):
+def combined_pool(conn, chat_id):
+    """Вбудований пул + власні завдання користувача."""
+    pool = {cat: list(items) for cat, items in TASKS.items()}
+    for r in storage.user_task_rows(conn, chat_id):
+        pool.setdefault(r["category"], []).append(r["text"])
+    return pool
+
+
+KNOWN_CATEGORIES = list(TASKS.keys())
+
+
+def all_categories(conn, chat_id):
+    """[(name, emoji), ...] — вбудовані + власні категорії користувача."""
+    cats = [(n, CATEGORY_EMOJI[n]) for n in KNOWN_CATEGORIES]
+    cats += [(r["name"], r["emoji"]) for r in storage.user_categories(conn, chat_id)]
+    return cats
+
+
+def resolve_category(conn, chat_id, typed):
+    """Звести введену назву до канонічної (регістр не важливий) або None."""
+    typed_l = typed.strip().lower()
+    for name, _ in all_categories(conn, chat_id):
+        if name.lower() == typed_l:
+            return name
+    return None
+
+
+def emoji_map(conn, chat_id):
+    """Емодзі вбудованих + власних категорій."""
+    m = dict(CATEGORY_EMOJI)
+    for r in storage.user_categories(conn, chat_id):
+        if r["emoji"]:
+            m[r["name"]] = r["emoji"]
+    return m
+
+
+def parse_add(raw, resolver):
+    """'Тіло: присісти 20 раз' -> ('Тіло','присісти 20 раз');
+    'прибрати стіл' -> ('Моє','прибрати стіл').
+    resolver(head) -> канонічна назва наявної категорії або None."""
+    if ":" in raw:
+        head, _, rest = raw.partition(":")
+        head, rest = head.strip(), rest.strip()
+        canon = resolver(head)
+        if canon and rest:
+            return canon, rest
+    return "Моє", raw.strip()
+
+
+def build_list_message(open_tasks, emap=None):
     """Текст + клавіатура зі списку відкритих завдань."""
     if not open_tasks:
         return "🎉 Усе виконано! Красава.", None
@@ -55,7 +106,7 @@ def build_list_message(open_tasks):
     buttons, row = [], []
     for i, t in enumerate(open_tasks, start=1):
         mark = "🔴 " if t["is_debt"] else ""
-        lines.append(f"{i}. {mark}{_emoji(t['category'])} {t['text']}")
+        lines.append(f"{i}. {mark}{_emoji(t['category'], emap)} {t['text']}")
         row.append(InlineKeyboardButton(f"✅ {i}", callback_data=f"done:{t['id']}"))
         if len(row) == 3:
             buttons.append(row); row = []
@@ -85,8 +136,9 @@ def next_reminder_keyboard():
 async def send_task_list(context, chat_id):
     conn = storage.get_conn(DB)
     open_tasks = storage.get_open_tasks(conn, chat_id)
+    emap = emoji_map(conn, chat_id)
     conn.close()
-    text, kb = build_list_message(open_tasks)
+    text, kb = build_list_message(open_tasks, emap)
     await context.bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
 
 
@@ -101,7 +153,8 @@ async def daily_job(context: ContextTypes.DEFAULT_TYPE):
     if not storage.has_tasks_for_day(conn, chat_id, day):
         _, obsyag = storage.get_user(conn, chat_id)
         norma = storage.get_norma(conn, chat_id)
-        picked = render(picker.pick_tasks(TASKS, obsyag), norma)
+        pool = combined_pool(conn, chat_id)
+        picked = render(picker.pick_tasks(pool, obsyag), norma)
         storage.assign_daily(conn, chat_id, day, picked)
     conn.close()
     if debts:
@@ -148,6 +201,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Невиконане за день стане боргом 🔴 й перейде на завтра.\n\n"
         "Команди:\n"
         "/today — показати завдання зараз\n"
+        "/add — додати своє завдання\n"
+        "/mytasks — мої завдання\n"
+        "/del N — видалити своє завдання\n"
+        "/cats — категорії\n"
+        "/addcat — створити категорію\n"
+        "/delcat — видалити свою категорію\n"
         "/obsyag N — скільки завдань на день (1–15)\n"
         "/norma N — «по скільки» кожне завдання (5 по 5 / 10 на 10)\n"
         "/time ГГ:ХХ — час ранкової розсилки\n"
@@ -164,8 +223,9 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not storage.has_tasks_for_day(conn, chat_id, day):
         _, obsyag = storage.get_user(conn, chat_id)
         norma = storage.get_norma(conn, chat_id)
+        pool = combined_pool(conn, chat_id)
         storage.assign_daily(
-            conn, chat_id, day, render(picker.pick_tasks(TASKS, obsyag), norma)
+            conn, chat_id, day, render(picker.pick_tasks(pool, obsyag), norma)
         )
     conn.close()
     await send_task_list(context, chat_id)
@@ -183,6 +243,140 @@ async def cmd_obsyag(update: Update, context: ContextTypes.DEFAULT_TYPE):
     storage.set_obsyag(conn, chat_id, n)
     conn.close()
     await update.message.reply_text(f"Готово: тепер {n} завдань на день.")
+
+
+async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    # беремо текст після "/add " як є (зберігаємо пробіли й двокрапку)
+    raw = update.message.text.partition(" ")[2].strip()
+    conn = storage.get_conn(DB)
+    if not raw:
+        cats = ", ".join(n for n, _ in all_categories(conn, chat_id))
+        conn.close()
+        await update.message.reply_text(
+            "Додати завдання:\n"
+            "/add прибрати на столі\n"
+            "або з категорією: /add Тіло: присісти 20 раз\n\n"
+            "Можеш вписати {n}, щоб підставлялася твоя норма: "
+            "/add Код: {n} комітів\n\n"
+            f"Категорії: {cats}\n"
+            "Нову категорію створи через /addcat"
+        )
+        return
+    cat, text = parse_add(raw, lambda h: resolve_category(conn, chat_id, h))
+    storage.add_user_task(conn, chat_id, cat, text)
+    total = len(storage.user_task_rows(conn, chat_id))
+    conn.close()
+    await update.message.reply_text(
+        f"✅ Додав у «{cat}»: {text}\n"
+        f"Своїх завдань усього: {total}. Вони тепер у рандомі.\n"
+        "Переглянути — /mytasks"
+    )
+
+
+async def cmd_mytasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    conn = storage.get_conn(DB)
+    rows = storage.user_task_rows(conn, chat_id)
+    emap = emoji_map(conn, chat_id)
+    conn.close()
+    if not rows:
+        await update.message.reply_text(
+            "Своїх завдань ще нема. Додай: /add текст завдання"
+        )
+        return
+    lines = ["📋 <b>Твої завдання:</b>\n"]
+    for r in rows:
+        lines.append(f"{r['id']}. {_emoji(r['category'], emap)} {r['text']}")
+    lines.append("\nВидалити: /del НОМЕР")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def cmd_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    try:
+        task_id = int(context.args[0])
+    except (IndexError, ValueError):
+        await update.message.reply_text("Приклад: /del 3 (номер бери з /mytasks)")
+        return
+    conn = storage.get_conn(DB)
+    ok = storage.delete_user_task(conn, chat_id, task_id)
+    conn.close()
+    await update.message.reply_text(
+        "🗑 Видалив." if ok else "Нема завдання з таким номером. Глянь /mytasks"
+    )
+
+
+async def cmd_addcat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    raw = update.message.text.partition(" ")[2].strip()
+    if not raw:
+        await update.message.reply_text(
+            "Створити категорію:\n"
+            "/addcat Робота\n"
+            "або з емодзі спереду: /addcat 💼 Робота"
+        )
+        return
+    # якщо перший токен — символ/емодзі (без літер і цифр), беремо його як емодзі
+    parts = raw.split()
+    emoji = ""
+    if parts and not any(ch.isalnum() for ch in parts[0]):
+        emoji = parts[0]
+        name = " ".join(parts[1:]).strip()
+    else:
+        name = raw
+    if not name:
+        await update.message.reply_text("Вкажи назву: /addcat Робота")
+        return
+    conn = storage.get_conn(DB)
+    if resolve_category(conn, chat_id, name):
+        conn.close()
+        await update.message.reply_text(f"Категорія «{name}» вже існує.")
+        return
+    storage.add_user_category(conn, chat_id, name, emoji)
+    conn.close()
+    shown = f"{emoji} {name}".strip()
+    await update.message.reply_text(
+        f"✅ Категорія «{shown}» створена.\n"
+        f"Додавай у неї: /add {name}: текст завдання"
+    )
+
+
+async def cmd_cats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    conn = storage.get_conn(DB)
+    cats = all_categories(conn, chat_id)
+    custom = {r["name"] for r in storage.user_categories(conn, chat_id)}
+    cnt = Counter(r["category"] for r in storage.user_task_rows(conn, chat_id))
+    conn.close()
+    lines = ["🗂 <b>Категорії:</b>\n"]
+    for name, emj in cats:
+        tag = " <i>(своя)</i>" if name in custom else ""
+        lines.append(f"{emj or '•'} {name} — {cnt.get(name, 0)} завд.{tag}")
+    lines.append("\nСтворити: /addcat Назва\nВидалити свою: /delcat Назва")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def cmd_delcat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    typed = update.message.text.partition(" ")[2].strip()
+    if not typed:
+        await update.message.reply_text("Приклад: /delcat Робота (назву бери з /cats)")
+        return
+    conn = storage.get_conn(DB)
+    canon = resolve_category(conn, chat_id, typed)
+    custom = {r["name"] for r in storage.user_categories(conn, chat_id)}
+    if not canon or canon not in custom:
+        conn.close()
+        await update.message.reply_text(
+            "Видаляти можна лише свої категорії. Глянь /cats"
+        )
+        return
+    storage.delete_user_category(conn, chat_id, canon)
+    conn.close()
+    await update.message.reply_text(
+        f"🗑 Категорію «{canon}» видалено. Її завдання перенесено в «Моє»."
+    )
 
 
 async def cmd_norma(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -243,9 +437,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn = storage.get_conn(DB)
         ok = storage.mark_done(conn, int(payload))
         open_tasks = storage.get_open_tasks(conn, chat_id)
+        emap = emoji_map(conn, chat_id)
         conn.close()
         # оновлюємо список у тому ж повідомленні
-        text, kb = build_list_message(open_tasks)
+        text, kb = build_list_message(open_tasks, emap)
         try:
             await q.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
         except Exception:
@@ -307,6 +502,12 @@ def main():
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("obsyag", cmd_obsyag))
     app.add_handler(CommandHandler("norma", cmd_norma))
+    app.add_handler(CommandHandler("add", cmd_add))
+    app.add_handler(CommandHandler("mytasks", cmd_mytasks))
+    app.add_handler(CommandHandler("del", cmd_del))
+    app.add_handler(CommandHandler("addcat", cmd_addcat))
+    app.add_handler(CommandHandler("cats", cmd_cats))
+    app.add_handler(CommandHandler("delcat", cmd_delcat))
     app.add_handler(CommandHandler("time", cmd_time))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CallbackQueryHandler(on_button))

@@ -35,6 +35,21 @@ def init_db(conn):
         );
         CREATE INDEX IF NOT EXISTS idx_tasks_open
             ON tasks (chat_id, status);
+
+        CREATE TABLE IF NOT EXISTS user_tasks (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id    INTEGER NOT NULL,
+            category   TEXT    NOT NULL DEFAULT 'Моє',
+            text       TEXT    NOT NULL,
+            created_at TEXT    NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS user_categories (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            name    TEXT    NOT NULL,
+            emoji   TEXT    NOT NULL DEFAULT ''
+        );
         """
     )
     # міграція для старих баз: додати колонку norma, якщо її ще нема
@@ -141,6 +156,66 @@ def mark_done(conn, task_id):
     )
     conn.commit()
     return cur.rowcount == 1  # True якщо справді щойно закрили
+
+
+# ---- власні завдання користувача ----
+
+def add_user_task(conn, chat_id, category, text):
+    now = datetime.now().isoformat(timespec="seconds")
+    cur = conn.execute(
+        "INSERT INTO user_tasks (chat_id, category, text, created_at) "
+        "VALUES (?,?,?,?)",
+        (chat_id, category, text, now),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def user_task_rows(conn, chat_id):
+    """Рядки своїх завдань: id, category, text (id потрібен для /del)."""
+    return conn.execute(
+        "SELECT id, category, text FROM user_tasks WHERE chat_id=? ORDER BY id",
+        (chat_id,),
+    ).fetchall()
+
+
+def delete_user_task(conn, chat_id, task_id):
+    cur = conn.execute(
+        "DELETE FROM user_tasks WHERE id=? AND chat_id=?", (task_id, chat_id)
+    )
+    conn.commit()
+    return cur.rowcount == 1
+
+
+# ---- власні категорії користувача ----
+
+def add_user_category(conn, chat_id, name, emoji=""):
+    cur = conn.execute(
+        "INSERT INTO user_categories (chat_id, name, emoji) VALUES (?,?,?)",
+        (chat_id, name, emoji),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def user_categories(conn, chat_id):
+    return conn.execute(
+        "SELECT name, emoji FROM user_categories WHERE chat_id=? ORDER BY id",
+        (chat_id,),
+    ).fetchall()
+
+
+def delete_user_category(conn, chat_id, name):
+    # завдання видаленої категорії переносимо в "Моє", щоб не губились
+    conn.execute(
+        "UPDATE user_tasks SET category='Моє' WHERE chat_id=? AND category=?",
+        (chat_id, name),
+    )
+    cur = conn.execute(
+        "DELETE FROM user_categories WHERE chat_id=? AND name=?", (chat_id, name)
+    )
+    conn.commit()
+    return cur.rowcount == 1
 
 
 def stats(conn, chat_id, today_str):

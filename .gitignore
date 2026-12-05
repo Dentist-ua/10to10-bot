@@ -3,6 +3,7 @@
 
 # Python
 venv/
+.venv/
 __pycache__/
 *.pyc
 *.pyo
@@ -12,4 +13,3 @@ __pycache__/
 .vscode/
 .DS_Store
 Thumbs.db
-EOF
