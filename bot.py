@@ -24,7 +24,10 @@ import picker
 from tasks_pool import TASKS, CATEGORY_EMOJI
 
 TZ = ZoneInfo("Europe/Kyiv")
-DB = os.environ.get("DB_PATH", "tenbyten.db")
+# База завжди поряд із цим файлом, а не в поточній робочій директорії,
+# щоб дані не губились при запуску з іншого місця.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "tenbyten.db"))
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO
